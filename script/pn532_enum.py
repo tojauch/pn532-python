@@ -87,6 +87,7 @@ PN532KillerCapabilities = [
     "HF15ESetDump",
     "HF15ESetWriteProtect",
     "HF15ESetResvEasAfiDsfid",
+    "HF15ESetupLego",
     "HfMfESetUid",
     "HfMfEload",
     "HfMfEread",

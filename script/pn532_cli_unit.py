@@ -700,16 +700,32 @@ class HF15Dump(DeviceRequiredUnit):
                 data[block] = resp.hex().upper()
                 print(f"Block {block}: {data[block]}")
             else:
-                data[block] 
+                data[block] = None
                 print(f"Block {block}: Failed to read")
                 
         if args.json:
             dump_data = {}
-            dump_data["Card"] = resp_info
-            dump_data["blocks"] = data
+            # Convert bytes to hex strings for JSON serialization
+            card_info = {
+                "flags": resp_info["flags"],
+                "uid": resp_info["uid"].hex().upper(),
+                "dsfid": resp_info["dsfid"],
+                "afi": resp_info["afi"],
+                "block_size": resp_info["block_size"],
+                "ic_reference": resp_info["ic_reference"],
+            }
+            dump_data["Card"] = card_info
+            # Convert None values to hex string representation
+            blocks = {}
+            for block, block_data in data.items():
+                if block_data is not None:
+                    blocks[str(block)] = block_data
+                else:
+                    blocks[str(block)] = None
+            dump_data["blocks"] = blocks
             file_name = "hf_15_" + resp_info['uid'].hex().upper() + ".json"
             with open(file_name, "w") as f:
-                json.dump(dump_data, f)
+                json.dump(dump_data, f, indent=2)
             print("Dump saved to " + file_name)
         
         if args.bin:
@@ -1169,6 +1185,133 @@ class HF15ESetResvEasAfiDsfid(DeviceRequiredUnit):
         print(
             f"Set Slot {args.slot} Resv, EAS, AFI, DSFID {CY}{'Success' if resp else 'Fail'}{C0}"
         )
+
+
+@hf_15.command("eSetupLego")
+class HF15ESetupLego(DeviceRequiredUnit):
+    """Complete setup of a LEGO tag emulation with full 66-block support"""
+    
+    def args_parser(self) -> ArgumentParserNoExit:
+        parser = ArgumentParserNoExit()
+        parser.description = "Setup complete LEGO tag emulation with 66 blocks"
+        parser.add_argument(
+            "--json",
+            type=str,
+            metavar="<file>",
+            help="JSON file with tag dump",
+        )
+        parser.add_argument(
+            "--bin",
+            type=str,
+            metavar="<file>",
+            help="BIN file with tag dump",
+        )
+        parser.add_argument(
+            "-u", "--uid",
+            type=str,
+            metavar="<hex>",
+            required=True,
+            help="UID to set (8 bytes, must start with E0)",
+        )
+        parser.add_argument(
+            "-s", "--slot", default=1, type=int, help="Emulator slot(1-8)"
+        )
+        return parser
+
+    def on_exec(self, args: argparse.Namespace):
+        # Validate UID
+        uid = args.uid
+        if not re.match(r"^[a-fA-F0-9]{16}$", uid):
+            print("❌ UID must be 8 bytes hex")
+            return
+        if uid[0:2].lower() != "e0":
+            print("❌ UID must start with E0")
+            return
+        
+        # Load dump data
+        if not args.json and not args.bin:
+            print("❌ Please provide either --json or --bin file")
+            return
+        
+        data = b""
+        card_info = {}
+        if args.json:
+            if not os.path.exists(args.json):
+                print(f"❌ JSON file '{args.json}' not found")
+                return
+            with open(args.json, "r") as f:
+                dump_data = json.load(f)
+            card_info = dump_data.get("Card", {})
+            if "blocks" not in dump_data:
+                print("❌ JSON file missing 'blocks' key")
+                return
+            num_blocks = card_info.get("block_size", 66)
+            for block in range(num_blocks):
+                if str(block) in dump_data["blocks"] and dump_data["blocks"][str(block)] is not None:
+                    data += bytes.fromhex(dump_data["blocks"][str(block)])
+                else:
+                    data += b'\x00\x00\x00\x00'
+        elif args.bin:
+            if not os.path.exists(args.bin):
+                print(f"❌ BIN file '{args.bin}' not found")
+                return
+            with open(args.bin, "rb") as f:
+                raw_data = f.read()
+
+            # Check if hex ASCII encoded
+            if len(raw_data) % 4 == 0 and all(chr(b) in '0123456789ABCDEFabcdef \n\r' for b in raw_data):
+                hex_str = raw_data.decode('ascii').replace('\n', '').replace('\r', '').replace(' ', '')
+                if len(hex_str) % 2 == 0:
+                    data = bytes.fromhex(hex_str)
+            else:
+                data = raw_data
+
+            # Pad to 264 bytes (66 blocks) if needed
+            if len(data) < 264:
+                data = data + b'\x00' * (264 - len(data))
+            elif len(data) > 264:
+                print(f"⚠️  Data size {len(data)} > 264, truncating to 66 blocks")
+                data = data[:264]
+
+        num_blocks = len(data) // 4
+        ic_reference = card_info.get("ic_reference", 0)
+
+        print(f"\n📝 Setting up LEGO tag emulation:")
+        print(f"   Slot:         {args.slot}")
+        print(f"   UID:          {uid}")
+        print(f"   Blocks:       {num_blocks}")
+        print(f"   IC reference: {ic_reference:#04x}")
+
+        slot_idx = args.slot - 1
+
+        # The block count in the emulator's Get-System-Information response is derived
+        # by the firmware from the UID pattern, not from any config page. Choosing a UID
+        # the firmware recognises as a large chip (e.g. an ICODE SLIX2 pattern → 79
+        # blocks) is what makes all the data readable. We therefore only upload the block
+        # data and set the UID — nothing else.
+        #
+        # Do NOT write the ISO 15693 system-info page (index 0xFF00) or the RESV/EAS/AFI/
+        # DSFID metadata (index 0xFC00) here: on firmware V1.0-20260314 the 0xFF00 write
+        # lands in block 0 and corrupts the real block-0 data (block 0 reads back the
+        # sysinfo payload instead of the tag header), which makes readers reject the tag.
+
+        # Step 1: Upload the block data.
+        print(f"\n⬆️  Setting dump data...")
+        resp = self.cmd.hf_15_eset_dump(slot_idx, data)
+        print(f"   {'✓ Success' if resp else '✗ Failed'}")
+
+        # Step 2: Set the UID (this drives the firmware's block count).
+        print(f"⬆️  Setting UID...")
+        resp = self.cmd.hf_15_eset_uid(slot_idx, bytes.fromhex(uid))
+        print(f"   {'✓ Success' if resp else '✗ Failed'}")
+
+        # Step 3: Switch to emulator mode.
+        print(f"\n⬆️  Switching to emulator mode (type=3, slot={args.slot})...")
+        self.device_com.set_work_mode(PN532KillerMode.EMULATOR, 3, slot_idx)
+
+        print(f"\n✅ LEGO tag emulation setup complete!")
+        print(f"   Device is now in emulator mode — scan with phone immediately.")
+        print(f"   (Run 'hw mode r' then 'hw mode e -t 3 -s {args.slot}' to re-activate later.)")
 
 
 @root.command("exit")

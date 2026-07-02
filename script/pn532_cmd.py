@@ -695,8 +695,10 @@ class Pn532CMD:
     def hf_15_read_block(self, block):
         command = b"\x01\x20" + bytes([block])
         resp = self.device.send_cmd_sync(Command.InDataExchange, command)
-        if len(resp.data) == 5 and resp.data[0] == 0x00:
-            return resp.data[1:]
+        if DEBUG:
+            print(f"Block {block}: resp.data len={len(resp.data)}, hex={resp.data.hex().upper() if resp.data else 'EMPTY'}")
+        if len(resp.data) == 4:
+            return resp.data
         return None
 
     def hf_15_write_block(self, block, data):
@@ -811,11 +813,76 @@ class Pn532CMD:
         resp_save = self.hf_15_esave(slot)
         return resp_set and resp_save
 
+    def hf_15_eset_sysinfo_page(self, slot, num_blocks, ic_reference):
+        """
+        Write ISO15693 system info to the 0xFF00 config page.
+        Layout: [num_blocks-1, bytes_per_block-1 (0x03), ic_reference, 0x00]
+        """
+        data = bytes([num_blocks - 1, 0x03, ic_reference, 0x00])
+        resp_set = self.upload_data_block(type=0x03, slot=slot + 0x1A, index=0xFF00, data=data)
+        resp_save = self.hf_15_esave(slot)
+        return resp_set and resp_save
+
+    def hf_15_debug_readback(self, slot):
+        """
+        Read back all special config pages to verify what the firmware actually stored.
+        Returns dict: {'FF': hex_str, 'FE': hex_str, 'FC': hex_str, 'FB': hex_str}
+        """
+        transfer_slot = slot + 0x1A
+        try:
+            self.prepare_get_emulator_data(type=0x03, slot=transfer_slot)
+            sleep(0.05)
+            results = {}
+            for key, index in [("FF", 0xFF00), ("FE", 0xFE00), ("FC", 0xFC00), ("FB", 0xFB00)]:
+                raw = self.download_data_block(type=0x03, slot=transfer_slot, index=index)
+                results[key] = raw.hex().upper() if isinstance(raw, (bytes, bytearray)) else str(raw)
+            return results
+        except Exception as e:
+            return {"error": str(e)}
+
+    def hf_15_read_system_pages(self, slot):
+        """
+        Read ISO15693 emulator system config pages (FF/FE/FD/FC/FB).
+        Call after switching to emulator mode for accurate results.
+        Returns dict: {'FF': bytes, 'FE': bytes, ...}
+        """
+        transfer_slot = slot + 0x1A
+        self.prepare_get_emulator_data(type=0x03, slot=transfer_slot)
+        sleep(0.02)
+        system_index_map = {
+            "FF": 0xFF00,
+            "FE": 0xFE00,
+            "FD": 0xFD00,
+            "FC": 0xFC00,
+            "FB": 0xFB00,
+        }
+        pages = {}
+        for key, index in system_index_map.items():
+            data = self.download_data_block(type=0x03, slot=transfer_slot, index=index)
+            pages[key] = data
+        return pages
+
     def hf_15_esave(self, slot):
         """
         Save 15 emulator data
         """
         return self.upload_data_block_done(type = 0x03, slot = slot + 0x1A, extra = b"\x00" * 4)
+
+    def hf_15_eset_dump_with_sysinfo(self, slot, bin_data, block_size, ic_reference, flags=0x0F):
+        """
+        Upload all blocks and commit with system-info encoded in the done-packet
+        extra bytes so the firmware sets the correct block count in its
+        Get-System-Information response.
+
+        The extra bytes follow the same layout as hf_15_set_gen2_config cmd 0x47:
+          [block_size-1, bytes_per_block-1 (0x03), ic_reference, flags]
+        """
+        for block_index in range(0, len(bin_data), 4):
+            block_data = bin_data[block_index:block_index + 4]
+            resp = self.upload_data_block(type = 0x03, slot = slot + 0x1A, index = block_index // 4, data = block_data)
+            print(f"Set block {block_index // 4:02d} {block_data.hex()}: {resp}")
+        extra = bytes([block_size - 1, 0x03, ic_reference, flags])
+        return self.upload_data_block_done(type = 0x03, slot = slot + 0x1A, extra = extra)
 
     @expect_response(Status.SUCCESS)
     def hf_mf_load(self, dump_map, slot = 0):
